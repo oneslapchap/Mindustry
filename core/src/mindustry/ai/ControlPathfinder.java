@@ -1190,13 +1190,14 @@ public class ControlPathfinder implements Runnable{
 
         boolean any = false;
 
-        long fieldKey = FieldIndex.get(destPos, costId, team);
-
         //use existing request if it exists.
         if(request != null && (request.destination == destPos ||
             //can only recompute path only twice a second, unless it's far away
             (Time.timeSinceMillis(request.lastRecomputeTime) < 1000 && Mathf.dst(destX, destY, request.destination % wwidth, request.destination / wwidth) <= 4f))){
             request.lastUpdateId = state.updateId;
+
+            //the field being followed is the one belonging to the request's destination, which may differ slightly from the current destination
+            long fieldKey = FieldIndex.get(request.destination, costId, team);
 
             Tile initialTileOn = tileOn;
             //TODO: should fields be accessible from this thread?
