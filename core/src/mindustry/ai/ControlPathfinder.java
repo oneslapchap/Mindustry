@@ -1190,130 +1190,27 @@ public class ControlPathfinder implements Runnable{
 
         boolean any = false;
 
-        long fieldKey = FieldIndex.get(destPos, costId, team);
-
         //use existing request if it exists.
-        if(request != null && (request.destination == destPos ||
+        boolean reuseRequest = request != null && (request.destination == destPos ||
             //can only recompute path only twice a second, unless it's far away
-            (Time.timeSinceMillis(request.lastRecomputeTime) < 1000 && Mathf.dst(destX, destY, request.destination % wwidth, request.destination / wwidth) <= 4f))){
-            request.lastUpdateId = state.updateId;
+            (Time.timeSinceMillis(request.lastRecomputeTime) < 1000 && Mathf.dst(destX, destY, request.destination % wwidth, request.destination / wwidth) <= 4f));
 
-            Tile initialTileOn = tileOn;
-            //TODO: should fields be accessible from this thread?
-            FieldCache fieldCache = null;
-            try{
-                fieldCache = fields.get(fieldKey);
-            }catch(Exception ignored){ //TODO fix this, rare crash due to remove() elsewhere
-            }
-            if(fieldCache == null) fieldCache = request.oldCache;
-
-            if(fieldCache != null && tileOn != null){
-                FieldCache old = request.oldCache;
-                FieldCache targetCache = old != null ? old : fieldCache;
-                boolean requeue = old == null;
-                //nullify the old field to be GCed, as it cannot be relevant anymore (this path is complete)
-                if(fieldCache != request.oldCache && fieldCache.frontier.isEmpty() && old != null){
-                    request.oldCache = null;
-                }
-
-                fieldCache.lastUpdateId = state.updateId;
-                int maxIterations = 30; //TODO higher/lower number? is this still too slow?
-                int i = 0;
-                boolean recalc = false;
-
-                if(packedPos == actualDestPos){
-                    request.lastTargetTile = tileOn;
-                //TODO last pos can change if the flowfield changes.
-                }else if(initialTileOn.pos() != request.lastTile || request.lastTargetTile == null){
-                    boolean anyNearSolid = false;
-
-                    //find the next tile until one near a solid block is discovered
-                    while(i ++ < maxIterations){
-                        int value = getCost(targetCache, tileOn.x, tileOn.y, requeue);
-
-                        Tile current = null;
-                        int minCost = 0;
-                        for(int dir = 0; dir < 4; dir ++){
-                            Point2 point = Geometry.d4[dir];
-                            int dx = tileOn.x + point.x, dy = tileOn.y + point.y;
-
-                            Tile other = world.tile(dx, dy);
-
-                            if(other == null) continue;
-
-                            int packed = world.packArray(dx, dy);
-                            int otherCost = getCost(targetCache, dx, dy, requeue), relCost = otherCost - value;
-
-                            if(relCost > 2 || otherCost <= 0){
-                                anyNearSolid = true;
-                            }
-
-                            if((value == 0 || otherCost < value) && otherCost != impassable && ((otherCost != 0 && (current == null || otherCost < minCost)) || packed == actualDestPos || packed == destPos) && passable(team, cost, packed)){
-                                current = other;
-                                minCost = otherCost;
-                                //no need to keep searching.
-                                if(packed == destPos || packed == actualDestPos){
-                                    break;
-                                }
-                            }
-                        }
-
-                        //TODO raycast spam = extremely slow
-                        //...flowfield integration spam is also really slow.
-                        if(!(current == null || (unit.type.canDrown && current.dangerous() && !tileOn.dangerous()))){
-
-                            //when anyNearSolid is false, no solid tiles have been encountered anywhere so far, so raycasting is a waste of time
-                            if(anyNearSolid && !(tileOn.dangerous() && costId == costIdGround) && raycastRect(initialCost, unit.x, unit.y, current.x * tilesize, current.y * tilesize, team, cost, initialTileOn.x, initialTileOn.y, current.x, current.y, tileRectSize)){
-
-                                //TODO this may be a mistake
-                                if(tileOn == initialTileOn){
-                                    recalc = true;
-                                    any = true;
-                                }
-                                pathResult.next = current;
-
-                                break;
-                            }else{
-
-                                tileOn = current;
-                                any = true;
-
-                                int a = current.array();
-
-                                if(a == destPos || a == actualDestPos){
-                                    break;
-                                }
-                            }
-
-                        }else{
-                            break;
-                        }
-                    }
-
-                    request.lastTargetTile = any ? tileOn : null;
-                    if(showDebug && tileOn != null && Core.graphics.getFrameId() % 30 == 0){
-                        Fx.placeBlock.at(tileOn.worldx(), tileOn.worldy(), 1);
-                    }
-                }
-
-                if(request.lastTargetTile != null){
-                    if(showDebug && Core.graphics.getFrameId() % 30 == 0){
-                        Fx.breakBlock.at(request.lastTargetTile.worldx(), request.lastTargetTile.worldy(), 1);
-                    }
-                    pathResult.dest.set(request.lastTargetTile.worldx(), request.lastTargetTile.worldy());
-                    pathResult.move = true;
-                    request.lastTile = recalc ? -1 : initialTileOn.pos();
-                    return pathResult;
-                }
-            }
-        }else{
+        if(!reuseRequest){
+            FieldCache previousField = null;
             //destroy the old one immediately, it's invalid now
             if(request != null){
                 request.lastUpdateId = -1000;
+                //keep following the previous field so a moving destination does not freeze the unit
+                try{
+                    previousField = fields.get(FieldIndex.get(request.destination, costId, team));
+                }catch(Exception ignored){ //TODO fix this, rare crash due to remove() elsewhere
+                }
+                if(previousField == null) previousField = request.oldCache;
             }
 
             //queue new request.
             unitRequests.put(unit, request = new PathRequest(unit, team, costId, destPos));
+            request.oldCache = previousField;
 
             PathRequest f = request;
             request.lastRecomputeTime = Time.millis();
@@ -1323,9 +1220,120 @@ public class ControlPathfinder implements Runnable{
                 threadPathRequests.add(f);
                 recalculatePath(f);
             });
+        }
 
-            pathResult.move = false;
-            return pathResult;
+        request.lastUpdateId = state.updateId;
+
+        //the live destination may have moved; follow the field that belongs to this request
+        long fieldKey = FieldIndex.get(request.destination, costId, team);
+
+        Tile initialTileOn = tileOn;
+        //TODO: should fields be accessible from this thread?
+        FieldCache fieldCache = null;
+        try{
+            fieldCache = fields.get(fieldKey);
+        }catch(Exception ignored){ //TODO fix this, rare crash due to remove() elsewhere
+        }
+        if(fieldCache == null) fieldCache = request.oldCache;
+
+        if(fieldCache != null && tileOn != null){
+            FieldCache old = request.oldCache;
+            FieldCache targetCache = old != null ? old : fieldCache;
+            boolean requeue = old == null;
+            //nullify the old field to be GCed, as it cannot be relevant anymore (this path is complete)
+            if(fieldCache != request.oldCache && fieldCache.frontier.isEmpty() && old != null){
+                request.oldCache = null;
+            }
+
+            fieldCache.lastUpdateId = state.updateId;
+            int maxIterations = 30; //TODO higher/lower number? is this still too slow?
+            int i = 0;
+            boolean recalc = false;
+
+            if(packedPos == actualDestPos){
+                request.lastTargetTile = tileOn;
+            //TODO last pos can change if the flowfield changes.
+            }else if(initialTileOn.pos() != request.lastTile || request.lastTargetTile == null){
+                boolean anyNearSolid = false;
+
+                //find the next tile until one near a solid block is discovered
+                while(i ++ < maxIterations){
+                    int value = getCost(targetCache, tileOn.x, tileOn.y, requeue);
+
+                    Tile current = null;
+                    int minCost = 0;
+                    for(int dir = 0; dir < 4; dir ++){
+                        Point2 point = Geometry.d4[dir];
+                        int dx = tileOn.x + point.x, dy = tileOn.y + point.y;
+
+                        Tile other = world.tile(dx, dy);
+
+                        if(other == null) continue;
+
+                        int packed = world.packArray(dx, dy);
+                        int otherCost = getCost(targetCache, dx, dy, requeue), relCost = otherCost - value;
+
+                        if(relCost > 2 || otherCost <= 0){
+                            anyNearSolid = true;
+                        }
+
+                        if((value == 0 || otherCost < value) && otherCost != impassable && ((otherCost != 0 && (current == null || otherCost < minCost)) || packed == actualDestPos || packed == destPos) && passable(team, cost, packed)){
+                            current = other;
+                            minCost = otherCost;
+                            //no need to keep searching.
+                            if(packed == destPos || packed == actualDestPos){
+                                break;
+                            }
+                        }
+                    }
+
+                    //TODO raycast spam = extremely slow
+                    //...flowfield integration spam is also really slow.
+                    if(!(current == null || (unit.type.canDrown && current.dangerous() && !tileOn.dangerous()))){
+
+                        //when anyNearSolid is false, no solid tiles have been encountered anywhere so far, so raycasting is a waste of time
+                        if(anyNearSolid && !(tileOn.dangerous() && costId == costIdGround) && raycastRect(initialCost, unit.x, unit.y, current.x * tilesize, current.y * tilesize, team, cost, initialTileOn.x, initialTileOn.y, current.x, current.y, tileRectSize)){
+
+                            //TODO this may be a mistake
+                            if(tileOn == initialTileOn){
+                                recalc = true;
+                                any = true;
+                            }
+                            pathResult.next = current;
+
+                            break;
+                        }else{
+
+                            tileOn = current;
+                            any = true;
+
+                            int a = current.array();
+
+                            if(a == destPos || a == actualDestPos){
+                                break;
+                            }
+                        }
+
+                    }else{
+                        break;
+                    }
+                }
+
+                request.lastTargetTile = any ? tileOn : null;
+                if(showDebug && tileOn != null && Core.graphics.getFrameId() % 30 == 0){
+                    Fx.placeBlock.at(tileOn.worldx(), tileOn.worldy(), 1);
+                }
+            }
+
+            if(request.lastTargetTile != null){
+                if(showDebug && Core.graphics.getFrameId() % 30 == 0){
+                    Fx.breakBlock.at(request.lastTargetTile.worldx(), request.lastTargetTile.worldy(), 1);
+                }
+                pathResult.dest.set(request.lastTargetTile.worldx(), request.lastTargetTile.worldy());
+                pathResult.move = true;
+                request.lastTile = recalc ? -1 : initialTileOn.pos();
+                return pathResult;
+            }
         }
 
         pathResult.move = false;
