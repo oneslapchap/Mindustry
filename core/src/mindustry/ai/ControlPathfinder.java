@@ -1190,7 +1190,7 @@ public class ControlPathfinder implements Runnable{
 
         boolean any = false;
 
-        long fieldKey = FieldIndex.get(destPos, costId, team);
+        long fieldKey = FieldIndex.get(request != null ? request.destination : destPos, costId, team);
 
         //use existing request if it exists.
         if(request != null && (request.destination == destPos ||
