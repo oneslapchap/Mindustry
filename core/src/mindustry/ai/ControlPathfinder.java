@@ -165,6 +165,8 @@ public class ControlPathfinder implements Runnable{
         //main thread only!
         long lastUpdateId = state.updateId;
         long lastRecomputeTime;
+        int lastDestination, lastFieldUpdate;
+        @Nullable FieldCache lastField;
 
         //both threads
         volatile boolean notFound = false;
@@ -173,7 +175,7 @@ public class ControlPathfinder implements Runnable{
         @Nullable volatile FieldCache oldCache;
 
         boolean lastRaycastResult = false;
-        int lastRaycastTile, lastWorldUpdate;
+        int lastRaycastTile = -1, lastRaycastDestination, lastWorldUpdate;
         int lastTile;
         @Nullable Tile lastTargetTile;
 
@@ -182,6 +184,7 @@ public class ControlPathfinder implements Runnable{
             this.costId = costId;
             this.team = team;
             this.destination = destination;
+            lastDestination = destination;
         }
     }
 
@@ -1032,6 +1035,7 @@ public class ControlPathfinder implements Runnable{
         int dest = findClosestNode(team, costId, goalX, goalY);
 
         if(dest == Integer.MAX_VALUE){
+            request.oldCache = null;
             request.notFound = true;
             //no node found (TODO: invalid state??)
             return;
@@ -1164,11 +1168,11 @@ public class ControlPathfinder implements Runnable{
         //tile rect size has tile size factored in, since the ray cannot have thickness
         float tileRectSize = tilesize + Tmp.r3.height;
 
-        int lastRaycastTile = request == null || world.tileChanges != request.lastWorldUpdate ? -1 : request.lastRaycastTile;
         boolean raycastResult = request != null && request.lastRaycastResult;
 
-        //cache raycast results to run every time the world updates, and every tile the unit crosses
-        if(lastRaycastTile != packedPos){
+        //Either end of the ray can move while the path request stays active.
+        if(request == null || world.tileChanges != request.lastWorldUpdate ||
+            request.lastRaycastTile != packedPos || request.lastRaycastDestination != actualDestPos){
             //near the destination, standard raycasting tends to break down, so use the more permissive 'near' variant that doesn't take into account edges of walls
             raycastResult = unit.within(destination, tilesize * 2.5f) ?
                 !raycastRect(initialCost, unit.x, unit.y, destination.x, destination.y, team, cost, tileX, tileY, actualDestX, actualDestY, tileRectSize) :
@@ -1176,6 +1180,7 @@ public class ControlPathfinder implements Runnable{
 
             if(request != null){
                 request.lastRaycastTile = packedPos;
+                request.lastRaycastDestination = actualDestPos;
                 request.lastRaycastResult = raycastResult;
                 request.lastWorldUpdate = world.tileChanges;
             }
@@ -1190,14 +1195,45 @@ public class ControlPathfinder implements Runnable{
 
         boolean any = false;
 
-        long fieldKey = FieldIndex.get(destPos, costId, team);
+        //Compare consecutive destinations to distinguish continuous movement from a new, distant order.
+        boolean nearby = request != null && request.destination != destPos &&
+            request.team == team && request.costId == costId && !request.notFound &&
+            Mathf.dst(destX, destY, request.lastDestination % wwidth, request.lastDestination / wwidth) <= 4f;
 
-        //use existing request if it exists.
-        if(request != null && (request.destination == destPos ||
-            //can only recompute path only twice a second, unless it's far away
-            (Time.timeSinceMillis(request.lastRecomputeTime) < 1000 && Mathf.dst(destX, destY, request.destination % wwidth, request.destination / wwidth) <= 4f))){
-            request.lastUpdateId = state.updateId;
+        //Let a pending field produce a waypoint before replacing it again for a moving destination.
+        if(request == null || request.destination != destPos &&
+            (Time.timeSinceMillis(request.lastRecomputeTime) >= 1000 ||
+            ((!nearby || request.lastField != null) && Mathf.dst(destX, destY, request.destination % wwidth, request.destination / wwidth) > 4f))){
+            PathRequest previous = request;
+            request = new PathRequest(unit, team, costId, destPos);
+            unitRequests.put(unit, request);
 
+            if(previous != null){
+                previous.invalidated = true;
+                queue.post(() -> threadPathRequests.remove(previous));
+
+                //Keep following the completed field while a nearby moving destination is replanned.
+                if(nearby && previous.lastField != null && previous.lastFieldUpdate == world.tileChanges){
+                    request.oldCache = previous.lastField;
+                }
+            }
+
+            PathRequest f = request;
+            request.lastRecomputeTime = Time.millis();
+            queue.post(() -> {
+                threadPathRequests.add(f);
+                recalculatePath(f);
+            });
+
+            if(request.oldCache == null) return pathResult;
+        }
+
+        request.lastUpdateId = state.updateId;
+        request.lastDestination = destPos;
+
+        if(tileOn != null){
+            //A moving target can change tiles before the request is recomputed. Follow the field built for this request.
+            long fieldKey = FieldIndex.get(request.destination, costId, team);
             Tile initialTileOn = tileOn;
             //TODO: should fields be accessible from this thread?
             FieldCache fieldCache = null;
@@ -1205,16 +1241,17 @@ public class ControlPathfinder implements Runnable{
                 fieldCache = fields.get(fieldKey);
             }catch(Exception ignored){ //TODO fix this, rare crash due to remove() elsewhere
             }
-            if(fieldCache == null) fieldCache = request.oldCache;
+            FieldCache old = request.oldCache;
+            if(fieldCache == null) fieldCache = old;
 
-            if(fieldCache != null && tileOn != null){
-                FieldCache old = request.oldCache;
+            if(fieldCache != null){
+                //Recompute the waypoint when switching to the completed field.
+                if(old != null && fieldCache != old && fieldCache.frontier.isEmpty()){
+                    request.oldCache = old = null;
+                    request.lastTargetTile = null;
+                }
                 FieldCache targetCache = old != null ? old : fieldCache;
                 boolean requeue = old == null;
-                //nullify the old field to be GCed, as it cannot be relevant anymore (this path is complete)
-                if(fieldCache != request.oldCache && fieldCache.frontier.isEmpty() && old != null){
-                    request.oldCache = null;
-                }
 
                 fieldCache.lastUpdateId = state.updateId;
                 int maxIterations = 30; //TODO higher/lower number? is this still too slow?
@@ -1303,29 +1340,13 @@ public class ControlPathfinder implements Runnable{
                     pathResult.dest.set(request.lastTargetTile.worldx(), request.lastTargetTile.worldy());
                     pathResult.move = true;
                     request.lastTile = recalc ? -1 : initialTileOn.pos();
+                    if(old == null && fieldCache.frontier.isEmpty()){
+                        request.lastField = fieldCache;
+                        request.lastFieldUpdate = world.tileChanges;
+                    }
                     return pathResult;
                 }
             }
-        }else{
-            //destroy the old one immediately, it's invalid now
-            if(request != null){
-                request.lastUpdateId = -1000;
-            }
-
-            //queue new request.
-            unitRequests.put(unit, request = new PathRequest(unit, team, costId, destPos));
-
-            PathRequest f = request;
-            request.lastRecomputeTime = Time.millis();
-
-            //on the pathfinding thread: initialize the request
-            queue.post(() -> {
-                threadPathRequests.add(f);
-                recalculatePath(f);
-            });
-
-            pathResult.move = false;
-            return pathResult;
         }
 
         pathResult.move = false;
