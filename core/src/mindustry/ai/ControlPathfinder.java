@@ -173,7 +173,7 @@ public class ControlPathfinder implements Runnable{
         @Nullable volatile FieldCache oldCache;
 
         boolean lastRaycastResult = false;
-        int lastRaycastTile, lastWorldUpdate;
+        int lastRaycastTile = -1, lastRaycastDest = -1, lastWorldUpdate;
         int lastTile;
         @Nullable Tile lastTargetTile;
 
@@ -1050,16 +1050,14 @@ public class ControlPathfinder implements Runnable{
         FieldCache cache = fields.get(FieldIndex.get(goalPos, costId, team));
         //if true, extra values are added on the sides of existing field cells that face new cells.
         boolean addingFrontier = true;
+        boolean newCache = false;
 
         //create the cache if it doesn't exist, and initialize it
         if(cache == null){
             cache = new FieldCache(pcost, costId, team, goalPos);
-            fields.put(cache.mapKey, cache);
-            FieldCache fcache = cache;
-            //register field in main thread for iteration
-            Core.app.post(() -> fieldList.add(fcache));
             cache.frontier.addFirst(goalPos);
             addingFrontier = false; //when it's a new field, there is no need to add to the frontier to merge the flowfield
+            newCache = true;
         }
 
         if(nodePath != null){
@@ -1086,6 +1084,13 @@ public class ControlPathfinder implements Runnable{
                     addFlowCluster(cache, other, addingFrontier);
                 }
             }
+        }
+
+        if(newCache){
+            fields.put(cache.mapKey, cache);
+            FieldCache fcache = cache;
+            //register field in main thread for iteration
+            Core.app.post(() -> fieldList.add(fcache));
         }
     }
 
@@ -1164,7 +1169,7 @@ public class ControlPathfinder implements Runnable{
         //tile rect size has tile size factored in, since the ray cannot have thickness
         float tileRectSize = tilesize + Tmp.r3.height;
 
-        int lastRaycastTile = request == null || world.tileChanges != request.lastWorldUpdate ? -1 : request.lastRaycastTile;
+        int lastRaycastTile = request == null || world.tileChanges != request.lastWorldUpdate || request.lastRaycastDest != actualDestPos ? -1 : request.lastRaycastTile;
         boolean raycastResult = request != null && request.lastRaycastResult;
 
         //cache raycast results to run every time the world updates, and every tile the unit crosses
@@ -1176,6 +1181,7 @@ public class ControlPathfinder implements Runnable{
 
             if(request != null){
                 request.lastRaycastTile = packedPos;
+                request.lastRaycastDest = actualDestPos;
                 request.lastRaycastResult = raycastResult;
                 request.lastWorldUpdate = world.tileChanges;
             }
@@ -1190,142 +1196,198 @@ public class ControlPathfinder implements Runnable{
 
         boolean any = false;
 
-        long fieldKey = FieldIndex.get(destPos, costId, team);
-
         //use existing request if it exists.
-        if(request != null && (request.destination == destPos ||
-            //can only recompute path only twice a second, unless it's far away
-            (Time.timeSinceMillis(request.lastRecomputeTime) < 1000 && Mathf.dst(destX, destY, request.destination % wwidth, request.destination / wwidth) <= 4f))){
-            request.lastUpdateId = state.updateId;
+        boolean reuseRequest = request != null && request.team == team && request.costId == costId &&
+            (request.destination == destPos ||
+            //can only recompute path only once a second, unless it's far away or the unit reached the old destination
+            (packedPos != request.destination &&
+                Time.timeSinceMillis(request.lastRecomputeTime) < 1000 &&
+                Mathf.dst(destX, destY, request.destination % wwidth, request.destination / wwidth) <= 4f));
 
-            Tile initialTileOn = tileOn;
-            //TODO: should fields be accessible from this thread?
-            FieldCache fieldCache = null;
-            try{
-                fieldCache = fields.get(fieldKey);
-            }catch(Exception ignored){ //TODO fix this, rare crash due to remove() elsewhere
-            }
-            if(fieldCache == null) fieldCache = request.oldCache;
+        if(!reuseRequest){
+            PathRequest oldReq = request;
+            FieldCache prevCache = null;
 
-            if(fieldCache != null && tileOn != null){
-                FieldCache old = request.oldCache;
-                FieldCache targetCache = old != null ? old : fieldCache;
-                boolean requeue = old == null;
-                //nullify the old field to be GCed, as it cannot be relevant anymore (this path is complete)
-                if(fieldCache != request.oldCache && fieldCache.frontier.isEmpty() && old != null){
-                    request.oldCache = null;
-                }
-
-                fieldCache.lastUpdateId = state.updateId;
-                int maxIterations = 30; //TODO higher/lower number? is this still too slow?
-                int i = 0;
-                boolean recalc = false;
-
-                if(packedPos == actualDestPos){
-                    request.lastTargetTile = tileOn;
-                //TODO last pos can change if the flowfield changes.
-                }else if(initialTileOn.pos() != request.lastTile || request.lastTargetTile == null){
-                    boolean anyNearSolid = false;
-
-                    //find the next tile until one near a solid block is discovered
-                    while(i ++ < maxIterations){
-                        int value = getCost(targetCache, tileOn.x, tileOn.y, requeue);
-
-                        Tile current = null;
-                        int minCost = 0;
-                        for(int dir = 0; dir < 4; dir ++){
-                            Point2 point = Geometry.d4[dir];
-                            int dx = tileOn.x + point.x, dy = tileOn.y + point.y;
-
-                            Tile other = world.tile(dx, dy);
-
-                            if(other == null) continue;
-
-                            int packed = world.packArray(dx, dy);
-                            int otherCost = getCost(targetCache, dx, dy, requeue), relCost = otherCost - value;
-
-                            if(relCost > 2 || otherCost <= 0){
-                                anyNearSolid = true;
-                            }
-
-                            if((value == 0 || otherCost < value) && otherCost != impassable && ((otherCost != 0 && (current == null || otherCost < minCost)) || packed == actualDestPos || packed == destPos) && passable(team, cost, packed)){
-                                current = other;
-                                minCost = otherCost;
-                                //no need to keep searching.
-                                if(packed == destPos || packed == actualDestPos){
-                                    break;
-                                }
-                            }
-                        }
-
-                        //TODO raycast spam = extremely slow
-                        //...flowfield integration spam is also really slow.
-                        if(!(current == null || (unit.type.canDrown && current.dangerous() && !tileOn.dangerous()))){
-
-                            //when anyNearSolid is false, no solid tiles have been encountered anywhere so far, so raycasting is a waste of time
-                            if(anyNearSolid && !(tileOn.dangerous() && costId == costIdGround) && raycastRect(initialCost, unit.x, unit.y, current.x * tilesize, current.y * tilesize, team, cost, initialTileOn.x, initialTileOn.y, current.x, current.y, tileRectSize)){
-
-                                //TODO this may be a mistake
-                                if(tileOn == initialTileOn){
-                                    recalc = true;
-                                    any = true;
-                                }
-                                pathResult.next = current;
-
-                                break;
-                            }else{
-
-                                tileOn = current;
-                                any = true;
-
-                                int a = current.array();
-
-                                if(a == destPos || a == actualDestPos){
-                                    break;
-                                }
-                            }
-
-                        }else{
-                            break;
-                        }
-                    }
-
-                    request.lastTargetTile = any ? tileOn : null;
-                    if(showDebug && tileOn != null && Core.graphics.getFrameId() % 30 == 0){
-                        Fx.placeBlock.at(tileOn.worldx(), tileOn.worldy(), 1);
-                    }
-                }
-
-                if(request.lastTargetTile != null){
-                    if(showDebug && Core.graphics.getFrameId() % 30 == 0){
-                        Fx.breakBlock.at(request.lastTargetTile.worldx(), request.lastTargetTile.worldy(), 1);
-                    }
-                    pathResult.dest.set(request.lastTargetTile.worldx(), request.lastTargetTile.worldy());
-                    pathResult.move = true;
-                    request.lastTile = recalc ? -1 : initialTileOn.pos();
-                    return pathResult;
-                }
-            }
-        }else{
             //destroy the old one immediately, it's invalid now
-            if(request != null){
-                request.lastUpdateId = -1000;
+            if(oldReq != null){
+                oldReq.invalidated = true;
+                oldReq.lastUpdateId = -1000;
+                queue.post(() -> threadPathRequests.remove(oldReq));
+
+                if(oldReq.team == team && oldReq.costId == costId &&
+                    Mathf.dst(destX, destY, oldReq.destination % wwidth, oldReq.destination / wwidth) <= 16f){
+                    try{
+                        prevCache = fields.get(FieldIndex.get(oldReq.destination, costId, team));
+                    }catch(Exception ignored){
+                    }
+                    if(oldReq.oldCache != null && (prevCache == null || !prevCache.frontier.isEmpty())){
+                        prevCache = oldReq.oldCache;
+                    }
+                    if(prevCache != null && prevCache.goalPos == packedPos){
+                        prevCache = null;
+                    }
+                }
             }
 
             //queue new request.
             unitRequests.put(unit, request = new PathRequest(unit, team, costId, destPos));
+            request.oldCache = prevCache;
+            request.lastRaycastTile = packedPos;
+            request.lastRaycastDest = actualDestPos;
+            request.lastRaycastResult = raycastResult;
+            request.lastWorldUpdate = world.tileChanges;
 
             PathRequest f = request;
             request.lastRecomputeTime = Time.millis();
 
             //on the pathfinding thread: initialize the request
             queue.post(() -> {
+                if(f.invalidated) return;
                 threadPathRequests.add(f);
                 recalculatePath(f);
             });
 
-            pathResult.move = false;
-            return pathResult;
+            if(prevCache == null){
+                pathResult.move = false;
+                return pathResult;
+            }
+        }
+
+        request.lastUpdateId = state.updateId;
+
+        long fieldKey = FieldIndex.get(request.destination, costId, team);
+        Tile initialTileOn = tileOn;
+        //TODO: should fields be accessible from this thread?
+        FieldCache fieldCache = null;
+        try{
+            fieldCache = fields.get(fieldKey);
+        }catch(Exception ignored){ //TODO fix this, rare crash due to remove() elsewhere
+        }
+        if(fieldCache == null) fieldCache = request.oldCache;
+
+        if(fieldCache != null && tileOn != null){
+            FieldCache old = request.oldCache;
+            //nullify the old field to be GCed, as it cannot be relevant anymore (this path is complete)
+            if(fieldCache != old && fieldCache.frontier.isEmpty() && old != null){
+                boolean ready = packedPos == fieldCache.goalPos || getCost(fieldCache, tileOn.x, tileOn.y, true) > 0;
+                if(!ready && !passable(team, cost, packedPos)){
+                    for(int dir = 0; dir < 4; dir++){
+                        Point2 point = Geometry.d4[dir];
+                        int dx = tileOn.x + point.x, dy = tileOn.y + point.y;
+                        if(dx >= 0 && dy >= 0 && dx < wwidth && dy < wheight && (world.packArray(dx, dy) == fieldCache.goalPos || getCost(fieldCache, dx, dy, false) > 0)){
+                            ready = true;
+                            break;
+                        }
+                    }
+                }
+                if(ready){
+                    request.oldCache = null;
+                    old = null;
+                    request.lastTargetTile = null;
+                }
+            }
+            FieldCache targetCache = old != null ? old : fieldCache;
+            boolean requeue = old == null;
+
+            fieldCache.lastUpdateId = state.updateId;
+            if(old != null && old != fieldCache){
+                old.lastUpdateId = state.updateId;
+            }
+
+            int goalPos = targetCache.goalPos;
+            int maxIterations = 30; //TODO higher/lower number? is this still too slow?
+            int i = 0;
+            boolean recalc = false;
+
+            if(packedPos == actualDestPos){
+                request.lastTargetTile = tileOn;
+                recalc = true;
+            //TODO last pos can change if the flowfield changes.
+            }else if(initialTileOn.pos() != request.lastTile || request.lastTargetTile == null){
+                boolean anyNearSolid = false;
+
+                //find the next tile until one near a solid block is discovered
+                while(i ++ < maxIterations){
+                    if(tileOn.array() == goalPos && goalPos != destPos) break;
+                    int value = getCost(targetCache, tileOn.x, tileOn.y, requeue);
+
+                    Tile current = null;
+                    int minCost = 0;
+                    for(int dir = 0; dir < 4; dir ++){
+                        Point2 point = Geometry.d4[dir];
+                        int dx = tileOn.x + point.x, dy = tileOn.y + point.y;
+
+                        Tile other = world.tile(dx, dy);
+
+                        if(other == null) continue;
+
+                        int packed = world.packArray(dx, dy);
+                        int otherCost = getCost(targetCache, dx, dy, requeue), relCost = otherCost - value;
+
+                        if(relCost > 2 || otherCost <= 0){
+                            anyNearSolid = true;
+                        }
+
+                        if((value == 0 || otherCost < value) && otherCost != impassable && ((otherCost != 0 && (current == null || otherCost < minCost)) || packed == actualDestPos || packed == destPos || packed == goalPos) && passable(team, cost, packed)){
+                            current = other;
+                            minCost = otherCost;
+                            //no need to keep searching.
+                            if(packed == destPos || packed == actualDestPos || packed == goalPos){
+                                break;
+                            }
+                        }
+                    }
+
+                    //TODO raycast spam = extremely slow
+                    //...flowfield integration spam is also really slow.
+                    if(!(current == null || (unit.type.canDrown && current.dangerous() && !tileOn.dangerous()))){
+
+                        //when anyNearSolid is false, no solid tiles have been encountered anywhere so far, so raycasting is a waste of time
+                        if(anyNearSolid && !(tileOn.dangerous() && costId == costIdGround) && raycastRect(initialCost, unit.x, unit.y, current.x * tilesize, current.y * tilesize, team, cost, initialTileOn.x, initialTileOn.y, current.x, current.y, tileRectSize)){
+
+                            //TODO this may be a mistake
+                            if(tileOn == initialTileOn){
+                                recalc = true;
+                                any = true;
+                            }
+                            pathResult.next = current;
+
+                            break;
+                        }else{
+
+                            tileOn = current;
+                            any = true;
+
+                            int a = current.array();
+
+                            if(a == destPos || a == actualDestPos || a == goalPos){
+                                break;
+                            }
+                        }
+
+                    }else{
+                        break;
+                    }
+                }
+
+                request.lastTargetTile = any ? tileOn : null;
+                if(request.lastTargetTile == null && targetCache == old && old != null){
+                    request.oldCache = null;
+                }
+                if(showDebug && tileOn != null && Core.graphics.getFrameId() % 30 == 0){
+                    Fx.placeBlock.at(tileOn.worldx(), tileOn.worldy(), 1);
+                }
+            }
+
+            if(request.lastTargetTile != null){
+                if(showDebug && Core.graphics.getFrameId() % 30 == 0){
+                    Fx.breakBlock.at(request.lastTargetTile.worldx(), request.lastTargetTile.worldy(), 1);
+                }
+                pathResult.dest.set(request.lastTargetTile.worldx(), request.lastTargetTile.worldy());
+                pathResult.move = true;
+                request.lastTile = recalc ? -1 : initialTileOn.pos();
+                return pathResult;
+            }
         }
 
         pathResult.move = false;
@@ -1334,6 +1396,7 @@ public class ControlPathfinder implements Runnable{
     }
 
     private void recalculatePath(ControlPathfinder.PathRequest request){
+        if(request.invalidated) return;
         initializePathRequest(request, request.team, request.costId, request.unit.tileX(), request.unit.tileY(), request.destination % wwidth, request.destination / wwidth);
     }
 
